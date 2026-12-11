@@ -1,5 +1,8 @@
 bin/
+__pycache__/
 settings.json
+*_cookies.txt
+cookies.txt
 *.vtt
 *.srt
 *.mp4

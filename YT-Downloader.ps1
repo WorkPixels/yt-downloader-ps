@@ -360,16 +360,15 @@ $xaml = @'
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="Cookies / Sign-In (Reddit &amp; Private):" FontSize="12" FontWeight="SemiBold" Foreground="#BAC2DE" VerticalAlignment="Center" Margin="0,0,12,0"/>
                         <ComboBox Name="cmbCookies" Grid.Column="1" Height="32">
                             <ComboBoxItem Content="None (Public links only)" IsSelected="True" Tag="none"/>
-                            <ComboBoxItem Content="Firefox (Recommended - Smart App Control safe)" Tag="browser:firefox"/>
-                            <ComboBoxItem Content="Edge" Tag="browser:edge"/>
-                            <ComboBoxItem Content="Chrome" Tag="browser:chrome"/>
-                            <ComboBoxItem Content="Brave" Tag="browser:brave"/>
+                            <ComboBoxItem Content="Firefox (works while open)" Tag="browser:firefox"/>
                             <ComboBoxItem Content="Custom cookies.txt file..." Tag="file"/>
                         </ComboBox>
+                        <Button Name="btnRedditLogin" Grid.Column="2" Content="Sign in to Reddit" Background="#FF4500" Foreground="#FFFFFF" Margin="8,0,0,0" Padding="12,5" ToolTip="Opens a clean Reddit sign-in window and saves cookies automatically (no browser extension needed)"/>
                     </Grid>
                     <Grid Name="pnlCookiesFile" Grid.Row="1" Margin="0,8,0,0" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
@@ -481,6 +480,7 @@ $txtOutputDir          = $window.FindName("txtOutputDir")
 $btnBrowse             = $window.FindName("btnBrowse")
 $btnOpenDir            = $window.FindName("btnOpenDir")
 $cmbCookies            = $window.FindName("cmbCookies")
+$btnRedditLogin        = $window.FindName("btnRedditLogin")
 $pnlCookiesFile        = $window.FindName("pnlCookiesFile")
 $txtCookiesFile        = $window.FindName("txtCookiesFile")
 $btnBrowseCookies      = $window.FindName("btnBrowseCookies")
@@ -538,11 +538,16 @@ function Load-Settings {
                 $txtCookiesFile.Text = $data.CookiesFile
             }
             if ($data.CookiesMode) {
+                $matched = $false
                 foreach ($item in $cmbCookies.Items) {
                     if ($item.Tag -eq $data.CookiesMode) {
                         $cmbCookies.SelectedItem = $item
+                        $matched = $true
                         break
                     }
+                }
+                if (-not $matched) {
+                    $cmbCookies.SelectedIndex = 0
                 }
             }
         } catch {}
@@ -550,10 +555,14 @@ function Load-Settings {
     $selTag = if ($cmbCookies.SelectedItem) { $cmbCookies.SelectedItem.Tag } else { "none" }
     $pnlCookiesFile.Visibility = if ($selTag -eq "file") { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
     $script:isInitializingSettings = $false
+    Save-Settings
 }
 
 function Get-CookieArgs {
-    param([bool]$ForCmdLine = $false)
+    param(
+        [bool]$ForCmdLine = $false,
+        [string]$TargetUrl = ""
+    )
     $selTag = if ($cmbCookies.SelectedItem) { [string]$cmbCookies.SelectedItem.Tag } else { "none" }
     if ($selTag.StartsWith("browser:")) {
         $browser = $selTag.Substring(8)
@@ -562,6 +571,9 @@ function Get-CookieArgs {
     elseif ($selTag -eq "file") {
         $cPath = $txtCookiesFile.Text.Trim()
         if ($cPath -and (Test-Path $cPath)) {
+            if ([System.IO.Path]::GetFileName($cPath) -ieq "reddit_cookies.txt" -and $TargetUrl -and ($TargetUrl -notmatch '(?:reddit\.com|redd\.it)')) {
+                return @()
+            }
             if ($ForCmdLine) {
                 return @("--cookies", "`"$cPath`"")
             } else {
@@ -588,6 +600,66 @@ $btnBrowseCookies.Add_Click({
         $txtCookiesFile.Text = $ofd.FileName
         Save-Settings
     }
+})
+
+$script:redditLoginProc = $null
+$script:redditLoginTimer = $null
+
+$btnRedditLogin.Add_Click({
+    $py = Get-Command "python" -ErrorAction SilentlyContinue
+    $loginScript = Join-Path $ScriptDir "reddit_login.py"
+    if (-not $py -or -not (Test-Path $loginScript)) {
+        [System.Windows.MessageBox]::Show("Python or reddit_login.py was not found.", "Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error)
+        return
+    }
+
+    $cookieFile = Join-Path $ScriptDir "reddit_cookies.txt"
+    $btnRedditLogin.IsEnabled = $false
+    Append-Log "Opening Reddit sign-in window... Log in and your session will save automatically."
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $py.Source
+    $psi.Arguments = "`"$loginScript`" `"$cookieFile`""
+    $psi.CreateNoWindow = $true
+    $psi.UseShellExecute = $false
+
+    try {
+        $script:redditLoginProc = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        $btnRedditLogin.IsEnabled = $true
+        Append-Log "Failed to launch Reddit sign-in window: $($_.Exception.Message)"
+        return
+    }
+
+    $script:redditLoginTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:redditLoginTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $script:redditLoginTimer.Add_Tick({
+        if ($script:redditLoginProc -and $script:redditLoginProc.HasExited) {
+            $script:redditLoginTimer.Stop()
+            $exitCode = $script:redditLoginProc.ExitCode
+            $script:redditLoginProc = $null
+            $btnRedditLogin.IsEnabled = $true
+
+            $cookieFile = Join-Path $ScriptDir "reddit_cookies.txt"
+            if ($exitCode -eq 0 -and (Test-Path $cookieFile)) {
+                $txtCookiesFile.Text = $cookieFile
+                foreach ($item in $cmbCookies.Items) {
+                    if ($item.Tag -eq "file") {
+                        $cmbCookies.SelectedItem = $item
+                        break
+                    }
+                }
+                Save-Settings
+                Append-Log "Reddit sign-in saved! You can now download Reddit videos directly."
+                if ($txtUrl.Text -match "reddit\.com|redd\.it") {
+                    Update-Preview -Force $true
+                }
+            } else {
+                Append-Log "Reddit sign-in was canceled or did not complete."
+            }
+        }
+    })
+    $script:redditLoginTimer.Start()
 })
 
 Load-Settings
@@ -739,7 +811,7 @@ function Update-Preview {
 
     $py = Get-Command "python" -ErrorAction SilentlyContinue
     $pyExe = if ($py) { $py.Source } else { "" }
-    $cookieArgs = Get-CookieArgs -ForCmdLine $false
+    $cookieArgs = Get-CookieArgs -ForCmdLine $false -TargetUrl $url
 
     $previewScript = {
         param($targetUrl, $platformType, $mId, $pythonPath, $cArgs)
@@ -1010,7 +1082,7 @@ $btnDownload.Add_Click({
         $argParts += "`"$ffmpegPath`""
     }
 
-    $dlCookieArgs = Get-CookieArgs -ForCmdLine $true
+    $dlCookieArgs = Get-CookieArgs -ForCmdLine $true -TargetUrl $url
     if ($dlCookieArgs.Count -gt 0) {
         $argParts += $dlCookieArgs
     }
